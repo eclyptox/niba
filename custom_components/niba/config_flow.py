@@ -145,21 +145,42 @@ class NibaConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     ) -> config_entries.ConfigFlowResult:
         """Re-enter a new token when the current one has expired."""
 
-        errors: dict[str, str] = {}
-        reauth_entry = self._get_reauth_entry()
+        return await self._async_new_token(
+            "reauth_confirm", self._get_reauth_entry(), user_input
+        )
 
+    async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None
+    ) -> config_entries.ConfigFlowResult:
+        """Swap in a fresh token before the current one expires."""
+
+        return await self._async_new_token(
+            "reconfigure", self._get_reconfigure_entry(), user_input
+        )
+
+    async def _async_new_token(
+        self,
+        step_id: str,
+        entry: config_entries.ConfigEntry,
+        user_input: dict[str, Any] | None,
+    ) -> config_entries.ConfigFlowResult:
+        """Validate a replacement token for ``entry`` and reload it."""
+
+        errors: dict[str, str] = {}
         if user_input is not None:
             raw = user_input[CONF_TOKEN]
             try:
                 info = decode_token(raw)
                 if info.is_expired:
                     errors[CONF_TOKEN] = "token_expired"
+                elif not _same_account(entry, info.email):
+                    errors[CONF_TOKEN] = "wrong_account"
                 else:
                     session = async_get_clientsession(self.hass)
                     client = NibaApiClient(session, raw)
                     await client.validate_token()
                     return self.async_update_reload_and_abort(
-                        reauth_entry,
+                        entry,
                         data_updates={CONF_TOKEN: info.raw_token},
                     )
             except NibaAuthError:
@@ -170,8 +191,22 @@ class NibaConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 errors["base"] = "unknown"
 
         return self.async_show_form(
-            step_id="reauth_confirm",
+            step_id=step_id,
             data_schema=vol.Schema({vol.Required(CONF_TOKEN): str}),
             errors=errors,
             description_placeholders={"url": NIBA_CLIENT_URL},
         )
+
+
+def _same_account(entry: config_entries.ConfigEntry, email: str | None) -> bool:
+    """Return whether a token belongs to the account the entry was set up with.
+
+    The unique_id starts with the account email (``email:cups``). A token of
+    another Niba account would silently swap whose data the entry shows.
+    Entries or tokens without an email cannot be checked and are let through.
+    """
+
+    unique_id = entry.unique_id or ""
+    if not email or "@" not in unique_id:
+        return True
+    return unique_id.split(":", 1)[0].lower() == email.lower()

@@ -278,3 +278,74 @@ async def test_every_placeholder_in_strings_is_provided(
             re.findall(r"\{(\w+)\}", strings["config"]["step"]["cups"]["description"])
         )
         assert needed <= provided
+
+
+async def test_reconfigure_swaps_the_token_before_it_expires(
+    recorder_mock: None, hass: HomeAssistant
+) -> None:
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=f"a@b.c:{CUPS}",
+        data={CONF_TOKEN: "old-token", CONF_CUPS: CUPS},
+    )
+    entry.add_to_hass(hass)
+    new_token = _jwt()
+
+    with _patch_client():
+        result = await entry.start_reconfigure_flow(hass)
+        assert result["step_id"] == "reconfigure"
+        assert result["description_placeholders"]["url"] == NIBA_CLIENT_URL
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {CONF_TOKEN: new_token}
+        )
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "reconfigure_successful"
+    assert entry.data[CONF_TOKEN] == new_token
+    assert entry.data[CONF_CUPS] == CUPS
+
+
+@pytest.mark.parametrize("start", ["reauth", "reconfigure"])
+async def test_a_token_from_another_account_is_refused(
+    recorder_mock: None, hass: HomeAssistant, start: str
+) -> None:
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=f"a@b.c:{CUPS}",
+        data={CONF_TOKEN: "old-token", CONF_CUPS: CUPS},
+    )
+    entry.add_to_hass(hass)
+
+    with _patch_client():
+        if start == "reauth":
+            result = await entry.start_reauth_flow(hass)
+        else:
+            result = await entry.start_reconfigure_flow(hass)
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {CONF_TOKEN: _jwt("someone@else.es")}
+        )
+
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {CONF_TOKEN: "wrong_account"}
+    assert entry.data[CONF_TOKEN] == "old-token"
+
+
+async def test_entries_without_an_email_accept_any_account(
+    recorder_mock: None, hass: HomeAssistant
+) -> None:
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=CUPS,
+        data={CONF_TOKEN: "old-token", CONF_CUPS: CUPS},
+    )
+    entry.add_to_hass(hass)
+    new_token = _jwt("someone@else.es")
+
+    with _patch_client():
+        result = await entry.start_reauth_flow(hass)
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {CONF_TOKEN: new_token}
+        )
+
+    assert result["reason"] == "reauth_successful"
+    assert entry.data[CONF_TOKEN] == new_token

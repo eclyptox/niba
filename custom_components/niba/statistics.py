@@ -32,6 +32,9 @@ from .const import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 
+# Unit conversion class of kWh (``EnergyConverter.UNIT_CLASS``).
+ENERGY_UNIT_CLASS = "energy"
+
 # Spanish supply points are metered in local time, and the DST days come back
 # with 23 or 25 readings accordingly.
 METER_TZ = ZoneInfo("Europe/Madrid")
@@ -52,14 +55,31 @@ def statistic_ids(cups: str) -> tuple[str, str]:
 
 
 def _metadata(statistic_id: str, name: str) -> StatisticMetaData:
-    return StatisticMetaData(
-        has_mean=False,
-        has_sum=True,
-        name=name,
-        source=DOMAIN,
-        statistic_id=statistic_id,
-        unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-    )
+    """Build the recorder metadata, in the shape this Home Assistant expects.
+
+    2025.4 replaced ``has_mean`` with ``mean_type`` and 2025.10 added
+    ``unit_class``; from 2026.11 a call without them no longer imports
+    anything. Older releases reject the new keys, so ask the TypedDict which
+    ones it declares instead of pinning a version.
+    """
+
+    fields = StatisticMetaData.__annotations__
+    metadata: dict[str, object] = {
+        "has_sum": True,
+        "name": name,
+        "source": DOMAIN,
+        "statistic_id": statistic_id,
+        "unit_of_measurement": UnitOfEnergy.KILO_WATT_HOUR,
+    }
+    if "mean_type" in fields:
+        from homeassistant.components.recorder.models import StatisticMeanType
+
+        metadata["mean_type"] = StatisticMeanType.NONE
+    else:
+        metadata["has_mean"] = False
+    if "unit_class" in fields:
+        metadata["unit_class"] = ENERGY_UNIT_CLASS
+    return StatisticMetaData(**metadata)  # type: ignore[typeddict-item]
 
 
 def _day_start(day: str) -> datetime | None:
@@ -154,9 +174,16 @@ async def _last_stat(
 
 
 async def async_import_statistics(
-    hass: HomeAssistant, client: NibaApiClient, cups: str
+    hass: HomeAssistant,
+    client: NibaApiClient,
+    cups: str,
+    prefetched: tuple[DailyConsumption, ...] = (),
 ) -> None:
-    """Import any hourly readings Niba has that the recorder does not."""
+    """Import any hourly readings Niba has that the recorder does not.
+
+    ``prefetched`` are days the coordinator already holds; when they cover
+    the range to import, no request is made.
+    """
 
     consumption_id, export_id = statistic_ids(cups)
     last_start, consumption_sum = await _last_stat(hass, consumption_id)
@@ -174,11 +201,13 @@ async def async_import_statistics(
             hass, consumption_id, export_id, date_start
         )
 
-    try:
-        days = await client.get_consumption_daily(cups, date_start, today)
-    except NibaApiError as err:
-        _LOGGER.debug("Skipping statistics import: %s", err)
-        return
+    days = _covered(prefetched, date_start, today)
+    if days is None:
+        try:
+            days = await client.get_consumption_daily(cups, date_start, today)
+        except NibaApiError as err:
+            _LOGGER.debug("Skipping statistics import: %s", err)
+            return
 
     if not days:
         return
@@ -201,6 +230,24 @@ async def async_import_statistics(
     _LOGGER.debug(
         "Imported %s hourly statistics from %s", len(consumption_rows), date_start
     )
+
+
+def _covered(
+    days: tuple[DailyConsumption, ...], date_start: date, date_end: date
+) -> tuple[DailyConsumption, ...] | None:
+    """Return the days in range if ``days`` spans all of it, else None."""
+
+    dated = [d for d in days if d.date]
+    if not dated:
+        return None
+    first = date.fromisoformat(min(d.date for d in dated if d.date)[:10])
+    last = date.fromisoformat(max(d.date for d in dated if d.date)[:10])
+    # Niba publishes a day or two late, so the newest day held may be a
+    # little before today: that is still everything there is to import.
+    if first > date_start or last < date_end - timedelta(days=RESTATEMENT_DAYS):
+        return None
+    start, end = date_start.isoformat(), date_end.isoformat()
+    return tuple(d for d in dated if d.date and start <= d.date[:10] <= end)
 
 
 async def _sums_before(

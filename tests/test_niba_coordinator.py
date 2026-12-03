@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import base64
 from datetime import UTC, datetime, timedelta
+import json
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.update_coordinator import UpdateFailed
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
@@ -19,6 +22,7 @@ from custom_components.niba.api import (
     NibaData,
     parse_balance,
     parse_bills,
+    parse_consumption_daily,
     parse_consumption_period,
     parse_user,
 )
@@ -63,6 +67,9 @@ class _FakeClient:
         self.bills_calls = 0
         self.period_calls = 0
         self.discover_calls = 0
+        self.daily: list[dict[str, Any]] = []
+        self.daily_error: Exception | None = None
+        self.daily_calls = 0
 
     async def get_contracts(self):
         return (
@@ -107,6 +114,12 @@ class _FakeClient:
         self._maybe_raise()
         return parse_balance({"amount": 5})
 
+    async def get_consumption_daily(self, cups: str, date_start, date_end):
+        self.daily_calls += 1
+        if self.daily_error is not None:
+            raise self.daily_error
+        return parse_consumption_daily(self.daily)
+
     async def fetch_data(self, cups: str) -> NibaData:
         return NibaData(
             user=await self.get_user(),
@@ -116,14 +129,25 @@ class _FakeClient:
         )
 
 
-def _entry(cups: str = CUPS) -> MockConfigEntry:
+def _jwt(expires_in: timedelta) -> str:
+    exp = int((datetime.now(UTC) + expires_in).timestamp())
+    parts = []
+    for item in ({"alg": "HS256"}, {"email": "a@b.c", "exp": exp}, b"sig"):
+        raw = item if isinstance(item, bytes) else json.dumps(item).encode()
+        parts.append(base64.urlsafe_b64encode(raw).rstrip(b"=").decode())
+    return ".".join(parts)
+
+
+def _entry(cups: str = CUPS, token: str = "eyJtoken") -> MockConfigEntry:
     return MockConfigEntry(
-        domain=DOMAIN, data={CONF_TOKEN: "eyJtoken", CONF_CUPS: cups}
+        domain=DOMAIN, data={CONF_TOKEN: token, CONF_CUPS: cups}, title="Niba X"
     )
 
 
-def _coordinator(hass: HomeAssistant, client: _FakeClient) -> NibaCoordinator:
-    entry = _entry()
+def _coordinator(
+    hass: HomeAssistant, client: _FakeClient, token: str = "eyJtoken"
+) -> NibaCoordinator:
+    entry = _entry(token=token)
     entry.add_to_hass(hass)
     return NibaCoordinator(hass, entry, client)
 
@@ -432,3 +456,108 @@ async def test_a_failing_statistics_import_does_not_break_the_refresh(
     await hass.async_block_till_done()
 
     assert data.consumption_period is not None
+
+
+async def test_an_expired_token_goes_to_reauth_without_asking_niba(
+    recorder_mock: None, hass: HomeAssistant
+) -> None:
+    client = _FakeClient()
+    coordinator = _coordinator(hass, client, token=_jwt(timedelta(minutes=-1)))
+
+    with pytest.raises(ConfigEntryAuthFailed):
+        await coordinator._async_update_data()
+
+    assert client.period_calls == 0
+    assert client.bills_calls == 0
+
+
+async def test_a_token_about_to_expire_raises_a_repair_issue(
+    recorder_mock: None, hass: HomeAssistant
+) -> None:
+    coordinator = _coordinator(hass, _FakeClient(), token=_jwt(timedelta(days=3)))
+
+    await coordinator._async_update_data()
+
+    issue_id = f"token_expiring_{coordinator.config_entry.entry_id}"
+    issue = ir.async_get(hass).async_get_issue(DOMAIN, issue_id)
+    assert issue is not None
+    assert issue.translation_key == "token_expiring"
+    assert issue.translation_placeholders["days"] in {"2", "3"}
+    assert issue.translation_placeholders["title"] == "Niba X"
+
+
+async def test_a_fresh_token_clears_the_repair_issue(
+    recorder_mock: None, hass: HomeAssistant
+) -> None:
+    coordinator = _coordinator(hass, _FakeClient(), token=_jwt(timedelta(days=3)))
+    await coordinator._async_update_data()
+    issue_id = f"token_expiring_{coordinator.config_entry.entry_id}"
+
+    coordinator._token_expires_at = datetime.now(UTC) + timedelta(days=80)
+    await coordinator._async_update_data()
+
+    assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is None
+
+
+async def test_recent_days_ride_the_bills_refresh(
+    recorder_mock: None, hass: HomeAssistant
+) -> None:
+    client = _FakeClient()
+    client.daily = [
+        {"date": "2026-11-10", "total_active_value": 12.0, "hour_measurements": []}
+    ]
+    coordinator = _coordinator(hass, client)
+
+    first = await coordinator._async_update_data()
+    second = await coordinator._async_update_data()
+
+    assert client.daily_calls == 1
+    assert first.last_day is not None
+    assert first.last_day.active_kwh == 12.0
+    assert second.recent_days == first.recent_days
+
+
+async def test_a_daily_readings_error_keeps_the_previous_days(
+    recorder_mock: None, hass: HomeAssistant
+) -> None:
+    client = _FakeClient()
+    client.daily = [
+        {"date": "2026-11-10", "total_active_value": 12.0, "hour_measurements": []}
+    ]
+    coordinator = _coordinator(hass, client)
+    await coordinator._async_update_data()
+
+    client.daily_error = NibaApiError("boom")
+    await coordinator.async_refresh_everything()
+
+    assert coordinator.last_update_success
+    assert coordinator.data.last_day.active_kwh == 12.0
+
+
+async def test_refresh_everything_refetches_the_bills(
+    recorder_mock: None, hass: HomeAssistant
+) -> None:
+    client = _FakeClient()
+    coordinator = _coordinator(hass, client)
+    await coordinator.async_refresh()
+
+    await coordinator.async_refresh_everything()
+
+    assert client.bills_calls == 2
+    assert coordinator.last_refreshed is not None
+
+
+async def test_seeding_the_floor_clamps_the_data_already_loaded(
+    recorder_mock: None, hass: HomeAssistant
+) -> None:
+    """A restart in the gap must not write a dip before the next refresh."""
+
+    client = _FakeClient(bills=[{"id": "1", "act_total_consumption": 100}])
+    client.period_value = 2.0
+    coordinator = _coordinator(hass, client)
+    await coordinator.async_refresh()
+    assert coordinator.data.accumulated_consumption == 102.0
+
+    coordinator.seed_accumulated_floor(140.0)
+
+    assert coordinator.data.accumulated_consumption == 140.0

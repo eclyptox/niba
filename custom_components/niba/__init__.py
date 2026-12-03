@@ -17,7 +17,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
     from .api import NibaApiClient
+    from .card import async_setup_card
     from .coordinator import NibaCoordinator
+
+    await async_setup_card(hass)
 
     session = async_get_clientsession(hass)
     client = NibaApiClient(session, entry.data[CONF_TOKEN])
@@ -33,3 +36,13 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
 
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Drop the entry's token-expiry repair issue along with it."""
+
+    from homeassistant.helpers import issue_registry as ir
+
+    from .const import DOMAIN
+
+    ir.async_delete_issue(hass, DOMAIN, f"token_expiring_{entry.entry_id}")

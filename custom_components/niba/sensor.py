@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -16,11 +17,12 @@ from homeassistant.components.sensor import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory, UnitOfEnergy
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .api import NibaData
-from .const import DOMAIN
+from .const import DOMAIN, NIBA_CLIENT_URL
 from .coordinator import NibaCoordinator
 
 
@@ -32,6 +34,31 @@ class NibaSensorDescription(SensorEntityDescription):
     extra_attrs_fn: Callable[[NibaData], dict[str, Any]] | None = None
     restore_floor: bool = False
     """Seed the coordinator's monotonic clamp from the restored state."""
+    exists_fn: Callable[[NibaData], bool] = lambda _: True
+    """Whether the supply has this sensor at all, judged on the first data."""
+
+
+def _hour_peak(data: NibaData) -> dict[str, Any]:
+    """Return the attributes of the last day with readings."""
+
+    day = data.last_day
+    if day is None:
+        return {}
+    attrs: dict[str, Any] = {"fecha": day.date, "importe": day.daily_consumption_amount}
+    readings = [(h.hour, h.active_value) for h in day.hours if h.active_value]
+    if readings:
+        hour, value = max(readings, key=lambda r: r[1] or 0)
+        attrs["hora_punta"] = hour
+        attrs["consumo_hora_punta"] = value
+    return attrs
+
+
+def _round(value: float | None, digits: int = 2) -> float | None:
+    return round(value, digits) if value is not None else None
+
+
+def _year_ago() -> date:
+    return (datetime.now(UTC) - timedelta(days=365)).date()
 
 
 SENSORS: tuple[NibaSensorDescription, ...] = (
@@ -220,6 +247,42 @@ SENSORS: tuple[NibaSensorDescription, ...] = (
             else None
         ),
     ),
+    # ── Último día con lecturas ───────────────────────────────────────────────
+    NibaSensorDescription(
+        key="last_day_consumption",
+        name="Consumo último día",
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        # ENERGY admits only TOTAL/TOTAL_INCREASING, and this is a daily
+        # figure, not a running total: same trade-off as the daily averages.
+        state_class=SensorStateClass.MEASUREMENT,
+        icon="mdi:calendar-today",
+        suggested_display_precision=2,
+        value_fn=lambda d: _round(d.last_day.active_kwh if d.last_day else None, 3),
+        extra_attrs_fn=_hour_peak,
+    ),
+    NibaSensorDescription(
+        key="last_day_export",
+        name="Vertido último día",
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        state_class=SensorStateClass.MEASUREMENT,
+        icon="mdi:transmission-tower-export",
+        suggested_display_precision=2,
+        value_fn=lambda d: _round(d.last_day.export_kwh if d.last_day else None, 3),
+        extra_attrs_fn=lambda d: {"fecha": d.last_day.date} if d.last_day else {},
+        exists_fn=lambda d: d.has_self_consumption,
+    ),
+    # ── Facturas ──────────────────────────────────────────────────────────────
+    NibaSensorDescription(
+        key="bills_last_12_months",
+        name="Facturado últimos 12 meses",
+        native_unit_of_measurement="€",
+        device_class=SensorDeviceClass.MONETARY,
+        state_class=SensorStateClass.TOTAL,
+        icon="mdi:receipt-text-clock",
+        suggested_display_precision=2,
+        value_fn=lambda d: _round(d.bills_amount_since(_year_ago())),
+        extra_attrs_fn=lambda d: {"facturas": len(d.bills_since(_year_ago()))},
+    ),
     # ── Diagnóstico ───────────────────────────────────────────────────────────────
     NibaSensorDescription(
         key="token_expires_at",
@@ -248,14 +311,17 @@ SENSORS: tuple[NibaSensorDescription, ...] = (
 )
 
 
-def _device_info(entry: ConfigEntry) -> dict[str, Any]:
+def device_info(entry: ConfigEntry) -> DeviceInfo:
     """Return one device per config entry, so several CUPS stay separate."""
 
-    return {
-        "identifiers": {(DOMAIN, entry.entry_id)},
-        "manufacturer": "Niba",
-        "name": entry.title or "Niba",
-    }
+    return DeviceInfo(
+        identifiers={(DOMAIN, entry.entry_id)},
+        manufacturer="Niba",
+        model="Punto de suministro",
+        name=entry.title or "Niba",
+        entry_type=DeviceEntryType.SERVICE,
+        configuration_url=NIBA_CLIENT_URL,
+    )
 
 
 async def async_setup_entry(
@@ -271,6 +337,7 @@ async def async_setup_entry(
             coordinator, entry, description
         )
         for description in SENSORS
+        if coordinator.data is None or description.exists_fn(coordinator.data)
     )
 
 
@@ -292,7 +359,7 @@ class NibaSensor(CoordinatorEntity[NibaCoordinator], SensorEntity):
         self._attr_unique_id = f"{entry.entry_id}_{description.key}"
         self._attr_has_entity_name = True
         self._attr_name = description.name
-        self._attr_device_info = _device_info(entry)
+        self._attr_device_info = device_info(entry)
 
     @property
     def available(self) -> bool:

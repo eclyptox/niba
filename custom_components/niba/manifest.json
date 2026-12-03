@@ -1,6 +1,10 @@
 {
   "domain": "niba",
   "name": "Niba",
+  "after_dependencies": [
+    "frontend",
+    "http"
+  ],
   "codeowners": [
     "@eclyptox"
   ],
@@ -9,8 +13,9 @@
     "recorder"
   ],
   "documentation": "https://github.com/eclyptox/niba-ha",
+  "integration_type": "service",
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/eclyptox/niba-ha/issues",
   "requirements": [],
-  "version": "0.5.0"
+  "version": "0.6.0"
 }

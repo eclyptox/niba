@@ -312,3 +312,42 @@ async def test_second_import_resumes_instead_of_restarting_the_sum(
     second = (client.windows[1][1] - client.windows[1][0]).days
     assert first > 300
     assert second < first / 5
+
+
+def test_metadata_has_the_keys_this_home_assistant_requires() -> None:
+    """From 2026.11 an import without mean_type / unit_class is dropped."""
+
+    from homeassistant.components.recorder.models import StatisticMetaData
+
+    from custom_components.niba.statistics import _metadata
+
+    metadata = _metadata("niba:x_energy_consumption", "x")
+    fields = StatisticMetaData.__annotations__
+    if "mean_type" in fields:
+        assert "mean_type" in metadata
+        assert "has_mean" not in metadata
+    else:
+        assert metadata["has_mean"] is False
+    if "unit_class" in fields:
+        assert metadata["unit_class"] == "energy"
+    assert metadata["has_sum"] is True
+
+
+def test_prefetched_days_cover_the_import_when_they_span_it() -> None:
+    from datetime import date
+
+    from custom_components.niba.api import parse_consumption_daily
+    from custom_components.niba.statistics import _covered
+
+    days = parse_consumption_daily(
+        [_day(f"2026-11-{d:02d}", [("00:00", 1.0, 0.0)]) for d in range(1, 30)]
+    )
+
+    covered = _covered(days, date(2026, 11, 25), date(2026, 11, 30))
+    assert covered is not None
+    assert [d.date for d in covered] == [f"2026-11-{d}" for d in range(25, 30)]
+    # Asking further back than what is held means fetching.
+    assert _covered(days, date(2026, 10, 1), date(2026, 11, 30)) is None
+    # A stale cache, days behind today, also means fetching.
+    assert _covered(days, date(2026, 11, 25), date(2026, 12, 10)) is None
+    assert _covered((), date(2026, 11, 25), date(2026, 11, 30)) is None

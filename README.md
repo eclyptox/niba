@@ -2,7 +2,7 @@
 
 [![hacs_badge](https://img.shields.io/badge/HACS-Custom-41BDF5.svg?logo=homeassistantcommunitystore&logoColor=white)](https://github.com/hacs/integration)
 [![Home Assistant](https://img.shields.io/badge/Home%20Assistant-2024.11%2B-blue?logo=homeassistant&logoColor=white)](https://www.home-assistant.io/)
-[![Tests](https://img.shields.io/badge/tests-103%20passed-brightgreen?logo=pytest&logoColor=white)](tests/)
+[![Tests](https://img.shields.io/badge/tests-132%20passed-brightgreen?logo=pytest&logoColor=white)](tests/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 Integración personalizada para Home Assistant que consulta el consumo eléctrico, facturas y saldo de los clientes de [Niba](https://niba.es), la cooperativa de energía renovable.
@@ -23,8 +23,43 @@ Integración personalizada para Home Assistant que consulta el consumo eléctric
 | Saldo monedero | Saldo disponible, con lo pendiente, cargado y gastado como atributos |
 | Batería solar | Parte del saldo que proviene de los excedentes de autoconsumo |
 | Última factura | Importe de la última factura, con el desglose completo como atributos: período, estado, consumo, base imponible, impuestos, término de potencia y de energía, alquiler del contador y excedentes de autoconsumo |
+| Consumo último día | kWh del último día que Niba ha publicado, con la fecha, el importe y la hora punta como atributos |
+| Vertido último día | kWh vertidos a la red ese día *(solo si tienes autoconsumo)* |
+| Facturado últimos 12 meses | Suma de las facturas de los últimos 365 días, con el número de facturas como atributo |
 | Consumo acumulado | Total histórico en kWh, apto para el Energy Dashboard |
 | Caducidad del token | *(diagnóstico)* Fecha de expiración del JWT, para avisarte por automatización antes de que caduque |
+| Actualizar ahora | *(botón)* Pide a Niba todo en el momento, facturas incluidas, sin esperar al ciclo de 6 horas |
+
+## Tarjeta
+
+<p align="center"><img src="docs/card.png" alt="Tarjeta de Niba con el período en curso, la gráfica de 30 días, la curva horaria de un día y el desglose de la última factura" width="420"></p>
+
+<p align="center"><sub>Captura con datos de ejemplo.</sub></p>
+
+La integración trae su propia tarjeta para el panel, **sin instalar nada más**: se registra sola al cargar la integración. En el editor del panel busca **Niba** en el selector de tarjetas, o añádela en YAML:
+
+```yaml
+type: custom:niba-card
+```
+
+Muestra:
+
+- **Período en curso**: importe acumulado, kWh, variación frente al período anterior y un anillo con el porcentaje de la estimación de Niba que ya llevas gastado.
+- **Media diaria, monedero y batería solar**, que abren el detalle de su sensor al tocarlas.
+- **Los últimos 30 días** en barras (kWh o €), con la media y el vertido a red debajo si tienes autoconsumo. Al tocar un día se abre su **curva horaria** con la hora punta.
+- **Facturas**: las últimas 12 en barras y el desglose de la seleccionada (energía, potencia, alquiler del contador, impuestos y descuento por autoconsumo), con el €/kWh y la comparación con tu media.
+- Un aviso cuando al token le quedan menos de 30 días y un botón para actualizar.
+
+Opciones (todas se pueden cambiar desde el editor visual):
+
+| Opción | Por defecto | Descripción |
+| --- | --- | --- |
+| `entry_id` | la primera | Punto de suministro, si tienes varios |
+| `title` | `Niba` | Título de la cabecera |
+| `days` | `30` | Días de la gráfica diaria (7-35) |
+| `show_period` / `show_tiles` / `show_daily` / `show_bills` | `true` | Mostrar u ocultar cada bloque |
+
+Los colores siguen el tema activo y se pueden ajustar con las variables `--niba-energy-color`, `--niba-money-color` y `--niba-solar-color` (por ejemplo desde el tema o con card-mod). La tarjeta no lee entidades: recibe los datos del coordinador por websocket (`niba/subscribe`) en cada actualización.
 
 ### Energy Dashboard
 
@@ -74,6 +109,8 @@ Los tokens de Niba duran **90 días** desde que inicias sesión. Cuando ocurre, 
 
 Si la clave `token` no aparece en el navegador, cierra sesión en la web de Niba y vuelve a entrar para que se genere una nueva.
 
+Para no llegar a ese punto, **una semana antes de que caduque** aparece un aviso en *Ajustes → Reparaciones*. Puedes cambiar el token cuando quieras desde *Ajustes → Dispositivos y servicios → Niba → ⋮ → Reconfigurar*. En ambos casos se comprueba que el token nuevo sea de la misma cuenta.
+
 ## Endpoints utilizados
 
 | Endpoint | Descripción |
@@ -82,13 +119,16 @@ Si la clave `token` no aparece en el navegador, cierra sesión en la web de Niba
 | `GET /cups/{cups}/bills` | Historial de facturas |
 | `GET /cups/{cups}/consumption-period` | Consumo del período de facturación actual |
 | `GET /balances` | Saldo del monedero y batería solar |
+| `GET /contracts` | Contratos, de donde se toma el CUPS |
+| `GET /cups/{cups}/consumption-daily` | Lecturas horarias por día (Energy Dashboard, sensores del último día y tarjeta) |
 
 ## Notas técnicas
 
 - Usa `aiohttp` a través del `DataUpdateCoordinator` de Home Assistant.
 - Las cuatro peticiones de cada ciclo se lanzan en paralelo con `asyncio.gather`.
-- El token JWT se valida localmente (expiración) antes de cada ciclo; si ha expirado, la entrada de configuración pasa a estado de error para que el usuario lo renueve.
-- Intervalo de actualización: consumo cada 60 minutos, facturas cada 6 horas.
+- El token JWT se valida localmente (expiración) antes de cada ciclo; si ha expirado, se pide volver a autenticar sin llamar a Niba.
+- Intervalo de actualización: consumo cada 60 minutos; facturas y lecturas diarias cada 6 horas.
+- **Diagnósticos**: *Ajustes → Dispositivos y servicios → Niba → ⋮ → Descargar diagnósticos* da las respuestas en bruto de Niba sin token, CUPS, nombre ni email, útil para abrir una incidencia si la API cambia.
 - El CUPS se toma de `/contracts`, que es lo que hace la propia web de Niba, y se normaliza a sus primeros 20 caracteres: es la forma en que la API los identifica (sus respuestas devuelven `cups_electricity` con esa longitud). Si Niba deja de reconocer el CUPS guardado, la integración vuelve a consultar el contrato y se corrige sola.
 - `end_at` del período es la última fecha con datos, no la fecha de cierre de la factura, así que no se expone ningún "días restantes".
 - Las medias diarias usan los valores que envía Niba; si no llegan, se calculan dividiendo el consumo del período entre los días transcurridos (el mismo criterio que la web).
@@ -114,3 +154,5 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
 .venv/bin/python -m pytest -q
 .venv/bin/ruff check custom_components tests
 ```
+
+La tarjeta es un único fichero sin dependencias ni compilación: `custom_components/niba/frontend/niba-card.js`.

@@ -11,9 +11,11 @@ from homeassistant.components.persistent_notification import async_create as pn_
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .api import (
+    DailyConsumption,
     NibaApiClient,
     NibaApiError,
     NibaAuthError,
@@ -27,8 +29,10 @@ from .const import (
     CONF_CUPS,
     CONF_TOKEN,
     DOMAIN,
+    RECENT_DAYS,
+    TOKEN_EXPIRY_WARNING_DAYS,
 )
-from .statistics import async_import_statistics
+from .statistics import METER_TZ, async_import_statistics
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -70,6 +74,8 @@ class NibaCoordinator(DataUpdateCoordinator[NibaData]):
         self._token_expires_at = _token_expiry(entry.data.get(CONF_TOKEN))
         self._entry = entry
         self._cups_rediscovered = False
+        self._recent_days: tuple[DailyConsumption, ...] = ()
+        self.last_refreshed: datetime | None = None
         super().__init__(
             hass,
             _LOGGER,
@@ -90,6 +96,29 @@ class NibaCoordinator(DataUpdateCoordinator[NibaData]):
             return
         if self._accumulated_floor is None or value > self._accumulated_floor:
             self._accumulated_floor = value
+        # The first refresh ran before the entities existed, without the
+        # floor. Clamp that data now: the sensor writes its first state right
+        # after restoring, and a dip there reads as a meter reset.
+        if self.data is not None:
+            self.data = self._finalize(self.data)
+
+    @property
+    def cups(self) -> str:
+        """Return the CUPS currently used to query Niba."""
+
+        return self._cups
+
+    @property
+    def token_expires_at(self) -> datetime | None:
+        """Return when the configured token stops working, if known."""
+
+        return self._token_expires_at
+
+    async def async_refresh_everything(self) -> None:
+        """Refresh now, bills and daily readings included."""
+
+        self._last_bills_fetch = None
+        await self.async_refresh()
 
     def _finalize(self, data: NibaData) -> NibaData:
         """Attach coordinator-held state and clamp the accumulated total."""
@@ -98,6 +127,7 @@ class NibaCoordinator(DataUpdateCoordinator[NibaData]):
             data,
             accumulated_floor=self._accumulated_floor,
             token_expires_at=self._token_expires_at,
+            recent_days=self._recent_days,
         )
         self._accumulated_floor = data.accumulated_consumption
         return data
@@ -129,15 +159,56 @@ class NibaCoordinator(DataUpdateCoordinator[NibaData]):
         )
         return True
 
+    def _check_token_expiry(self) -> None:
+        """Fail fast on an expired token and warn before it expires.
+
+        The expiry is read from the JWT itself, so there is no point asking
+        Niba with a token past it: go straight to reauth. A week before, a
+        repair issue gives the user time to renew it on their own schedule.
+        """
+
+        expires_at = self._token_expires_at
+        issue_id = f"token_expiring_{self._entry.entry_id}"
+        if expires_at is None:
+            ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+            return
+
+        remaining = expires_at - datetime.now(UTC)
+        if remaining <= timedelta(0):
+            ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+            raise ConfigEntryAuthFailed("El token de Niba ha caducado")
+
+        if remaining > timedelta(days=TOKEN_EXPIRY_WARNING_DAYS):
+            ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+            return
+
+        ir.async_create_issue(
+            self.hass,
+            DOMAIN,
+            issue_id,
+            is_fixable=False,
+            is_persistent=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key="token_expiring",
+            translation_placeholders={
+                "title": self._entry.title,
+                "days": str(max(remaining.days, 0)),
+                "date": expires_at.astimezone(METER_TZ).strftime("%d/%m/%Y %H:%M"),
+            },
+        )
+
     async def _async_update_data(self) -> NibaData:
+        self._check_token_expiry()
         try:
-            return await self._fetch_with_cups_recovery()
+            data = await self._fetch_with_cups_recovery()
         except NibaAuthError as err:
             raise ConfigEntryAuthFailed(str(err)) from err
         except NibaApiError as err:
             raise UpdateFailed(str(err)) from err
         except Exception as err:
             raise UpdateFailed(f"Error inesperado actualizando Niba: {err}") from err
+        self.last_refreshed = datetime.now(UTC)
+        return data
 
     async def _fetch_with_cups_recovery(self) -> NibaData:
         """Fetch a cycle, retrying once with the CUPS Niba has on record."""
@@ -166,6 +237,7 @@ class NibaCoordinator(DataUpdateCoordinator[NibaData]):
             self._last_bills_fetch = datetime.now(UTC)
             self._check_new_bill(data)
             # Hourly readings only change once a day; ride the bills cadence.
+            await self._refresh_recent_days()
             # Tied to the entry so unloading cancels it instead of leaving it
             # writing to a recorder that is going away.
             self._entry.async_create_background_task(
@@ -187,11 +259,31 @@ class NibaCoordinator(DataUpdateCoordinator[NibaData]):
             )
         )
 
+    async def _refresh_recent_days(self) -> None:
+        """Fetch the last weeks of daily readings, keeping the old ones on error.
+
+        They feed the last-day sensors and the card's chart. Neither is worth
+        failing the whole refresh over, so a Niba error only leaves the
+        previous days in place.
+        """
+
+        today = datetime.now(METER_TZ).date()
+        try:
+            self._recent_days = await self.client.get_consumption_daily(
+                self._cups, today - timedelta(days=RECENT_DAYS), today
+            )
+        except NibaAuthError:
+            raise
+        except NibaApiError as err:
+            _LOGGER.debug("Could not fetch recent daily readings: %s", err)
+
     async def _import_statistics(self) -> None:
         """Feed Niba's hourly readings to the Energy Dashboard."""
 
         try:
-            await async_import_statistics(self.hass, self.client, self._cups)
+            await async_import_statistics(
+                self.hass, self.client, self._cups, prefetched=self._recent_days
+            )
         except Exception:
             _LOGGER.exception("Could not import Niba statistics")
 

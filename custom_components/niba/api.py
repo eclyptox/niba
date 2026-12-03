@@ -196,6 +196,32 @@ class DailyConsumption:
     hours: tuple[HourMeasurement, ...]
     raw: Mapping[str, Any]
 
+    @property
+    def has_data(self) -> bool:
+        """Return whether Niba has published readings for this day yet."""
+
+        return bool(self.hours) or self.total_active_value is not None
+
+    @property
+    def active_kwh(self) -> float | None:
+        """Return kWh taken from the grid, summing the hours if no total."""
+
+        if self.total_active_value is not None:
+            return self.total_active_value
+        values = [h.active_value for h in self.hours if h.active_value is not None]
+        return sum(values) if values else None
+
+    @property
+    def export_kwh(self) -> float | None:
+        """Return kWh exported to the grid, summing the hours if no total."""
+
+        if self.total_out_active_value is not None:
+            return self.total_out_active_value
+        values = [
+            h.out_active_value for h in self.hours if h.out_active_value is not None
+        ]
+        return sum(values) if values else None
+
 
 @dataclass(frozen=True)
 class MonthlyConsumption:
@@ -253,6 +279,58 @@ class NibaData:
     """Lowest value ``accumulated_consumption`` may report (see the property)."""
     token_expires_at: datetime | None = None
     """Expiry of the configured JWT, filled in by the coordinator."""
+    recent_days: tuple[DailyConsumption, ...] = ()
+    """Last weeks of daily readings, oldest first, refreshed with the bills."""
+
+    @property
+    def sorted_bills(self) -> tuple[Bill, ...]:
+        """Return the bills newest first, undated ones last."""
+
+        dated = sorted(
+            (b for b in self.bills if b.end_at),
+            key=lambda b: b.end_at or "",
+            reverse=True,
+        )
+        return (*dated, *(b for b in self.bills if not b.end_at))
+
+    @property
+    def last_day(self) -> DailyConsumption | None:
+        """Return the most recent day Niba has readings for."""
+
+        with_data = [d for d in self.recent_days if d.date and d.has_data]
+        return max(with_data, key=lambda d: d.date or "") if with_data else None
+
+    @property
+    def has_self_consumption(self) -> bool:
+        """Return whether the supply exports energy (has solar self-consumption)."""
+
+        if any((d.export_kwh or 0) > 0 for d in self.recent_days):
+            return True
+        if any(
+            (b.self_consumption_surplus or 0) or (b.total_surplus or 0)
+            for b in self.bills
+        ):
+            return True
+        return bool(self.balance and (self.balance.solar_battery or 0) > 0)
+
+    def bills_since(self, since: date) -> tuple[Bill, ...]:
+        """Return the bills for periods ending on or after ``since``."""
+
+        return tuple(
+            b
+            for b in self.bills
+            if (end := _date_or_none(b.end_at)) is not None and end >= since
+        )
+
+    def bills_amount_since(self, since: date) -> float | None:
+        """Return the total billed for periods ending on or after ``since``."""
+
+        amounts = [
+            b.total_amount
+            for b in self.bills_since(since)
+            if b.total_amount is not None
+        ]
+        return sum(amounts) if amounts else None
 
     @property
     def last_bill(self) -> Bill | None:
@@ -693,6 +771,92 @@ class NibaApiClient:
             raise
         except Exception as err:
             raise NibaApiError(f"Error communicating with Niba API on {path}") from err
+
+
+CARD_BILLS = 24
+"""Bills sent to the dashboard card: two years is plenty for a chart."""
+
+
+def _r(value: float | None, digits: int = 2) -> float | None:
+    return round(value, digits) if value is not None else None
+
+
+def card_payload(data: NibaData) -> dict[str, Any]:
+    """Return the JSON-ready snapshot the dashboard card draws.
+
+    Kept here, free of Home Assistant, so the shape the frontend depends on is
+    tested without a running instance. Amounts are euros and energy is kWh.
+    """
+
+    period = data.consumption_period
+    balance = data.balance
+    return {
+        "period": (
+            {
+                "start": period.start_at,
+                "last_data": period.date_last_data or period.end_at,
+                "elapsed_days": period.elapsed_days,
+                "kwh": _r(period.consumption_value),
+                "amount": _r(period.consumption_amount),
+                "estimated_kwh": _r(period.estimated_consumption_value),
+                "estimated_amount": _r(period.estimated_consumption_amount),
+                "daily_kwh": _r(period.daily_average_value, 3),
+                "daily_amount": _r(period.daily_average_amount, 3),
+                "previous_comparison": _r(
+                    period.previous_period_comparison * 100
+                    if period.previous_period_comparison is not None
+                    else None,
+                    1,
+                ),
+            }
+            if period
+            else None
+        ),
+        "balance": (
+            {
+                "amount": _r(balance.amount),
+                "solar_battery": _r(balance.solar_battery),
+                "pending": _r(balance.pending_amount),
+                "total_loaded": _r(balance.total_loaded),
+                "total_spent": _r(balance.total_spent),
+            }
+            if balance
+            else None
+        ),
+        "bills": [
+            {
+                "code": bill.billing_code or bill.id,
+                "start": bill.start_at,
+                "end": bill.end_at,
+                "status": bill.status,
+                "kwh": _r(bill.act_total_consumption),
+                "total": _r(bill.total_amount),
+                "base": _r(bill.base_amount),
+                "tax": _r(bill.tax_amount),
+                "power": _r(bill.term_power),
+                "energy": _r(bill.nm_term_ener),
+                "rental": _r(bill.nm_rental_amount),
+                "self_consumption_discount": _r(bill.self_consumption_discount),
+                "wallet_surplus": _r(bill.wallet_surplus),
+            }
+            for bill in data.sorted_bills[:CARD_BILLS]
+        ],
+        "days": [
+            {
+                "date": day.date,
+                "kwh": _r(day.active_kwh, 3),
+                "export_kwh": _r(day.export_kwh, 3),
+                "amount": _r(day.daily_consumption_amount),
+                "hours": [_r(h.active_value, 3) for h in day.hours],
+            }
+            for day in data.recent_days
+            if day.date and day.has_data
+        ],
+        "self_consumption": data.has_self_consumption,
+        "token_expires_at": (
+            data.token_expires_at.isoformat() if data.token_expires_at else None
+        ),
+    }
 
 
 def _base64url_decode(value: str) -> bytes:
