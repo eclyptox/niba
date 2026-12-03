@@ -36,7 +36,7 @@ docker run --rm -e INPUT_GITHUB_TOKEN="$(gh auth token)" -e INPUT_CATEGORY=integ
   -e GITHUB_REPOSITORY=eclyptox/niba-ha ghcr.io/hacs/action:main
 ```
 
-Ojo: la action de HACS valida la rama **remota**, no el working tree, así que hay que pushear antes de fiarse de su resultado. El check `brands` está en `ignore` porque exige un PR a `home-assistant/brands`.
+Ojo: la action de HACS valida la rama **remota**, no el working tree, así que hay que pushear antes de fiarse de su resultado. El check `brands` pasa con los iconos propios de `custom_components/niba/brand/` (`icon.png` 256 px y `icon@2x.png` 512 px, fondo transparente), sin PR a `home-assistant/brands`. Son una hoja genérica, no el logo de Niba.
 
 ## Restricción: `api.py` no depende de Home Assistant
 

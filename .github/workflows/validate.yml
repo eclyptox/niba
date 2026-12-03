@@ -24,6 +24,4 @@ jobs:
       - uses: hacs/action@main
         with:
           category: integration
-          # brands requires a PR to home-assistant/brands (or local brand
-          # assets); it is only needed to enter the default HACS store.
-          ignore: brands
+          # The brands check passes with the icons in custom_components/niba/brand/.
