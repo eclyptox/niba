@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from .const import CONF_TOKEN, PLATFORMS
+from .const import CONF_EMAIL, CONF_PASSWORD, CONF_TOKEN, PLATFORMS
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -23,7 +23,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await async_setup_card(hass)
 
     session = async_get_clientsession(hass)
-    client = NibaApiClient(session, entry.data[CONF_TOKEN])
+    client = NibaApiClient(
+        session,
+        entry.data.get(CONF_TOKEN),
+        email=entry.data.get(CONF_EMAIL),
+        password=entry.data.get(CONF_PASSWORD),
+    )
     coordinator = NibaCoordinator(hass, entry, client)
     await coordinator.async_config_entry_first_refresh()
 

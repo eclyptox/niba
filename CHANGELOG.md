@@ -2,6 +2,18 @@
 
 Las versiones anteriores a la 0.6.0 están descritas en las [releases de GitHub](https://github.com/eclyptox/niba-ha/releases).
 
+## 0.7.0 — 2026-12-03
+
+### Nuevo
+
+- **Inicio de sesión con email y contraseña.** Niba ha pasado a dar tokens que duran **16 horas** (antes, 90 días) y su web no puede renovarlos sin volver a entrar, así que con un token pegado la integración se quedaba sin acceso cada noche. Ahora puede conectar con el email y la contraseña de la cuenta: inicia sesión sola, renueva el token una hora antes de que caduque y vuelve a entrar si Niba lo rechaza antes de tiempo. Cada token nuevo se guarda en la configuración para no tener que iniciar sesión tras un reinicio.
+- Añadir, volver a autenticar y **Reconfigurar** ofrecen las dos formas. Reconfigurar pasa una entrada existente de token a email y contraseña sin perder el historial.
+
+### Arreglado
+
+- La tarjeta decía «Token caducado» cuando al token le quedaba menos de un día. Ahora cuenta las horas, y con email y contraseña no muestra el aviso.
+- El aviso de Reparaciones decía «caduca en 0 días» en ese mismo caso; ahora da las horas.
+
 ## 0.6.0 — 2026-12-03
 
 ### Arreglado

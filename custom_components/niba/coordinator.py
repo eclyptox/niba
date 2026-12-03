@@ -48,6 +48,15 @@ def _token_expiry(token: str | None) -> datetime | None:
         return None
 
 
+def _remaining_text(remaining: timedelta) -> str:
+    """Return "3 días" / "1 día" / "16 horas", for the repair issue text."""
+
+    if remaining.days >= 1:
+        return f"{remaining.days} día" + ("s" if remaining.days > 1 else "")
+    hours = max(int(remaining.total_seconds() // 3600), 1)
+    return f"{hours} hora" + ("s" if hours > 1 else "")
+
+
 EVENT_NEW_BILL = f"{DOMAIN}_new_bill"
 
 # Niba's error code when the CUPS it receives is not one of the account's.
@@ -72,6 +81,9 @@ class NibaCoordinator(DataUpdateCoordinator[NibaData]):
         self._known_bill_id: str | None = None
         self._accumulated_floor: float | None = None
         self._token_expires_at = _token_expiry(entry.data.get(CONF_TOKEN))
+        # With credentials the client logs in by itself; store each new token
+        # so a restart does not have to log in again.
+        client.on_token = self._handle_new_token
         self._entry = entry
         self._cups_rediscovered = False
         self._recent_days: tuple[DailyConsumption, ...] = ()
@@ -159,17 +171,34 @@ class NibaCoordinator(DataUpdateCoordinator[NibaData]):
         )
         return True
 
+    def _handle_new_token(self, token: str) -> None:
+        """Keep the token the client just got, in memory and in the entry."""
+
+        self._token_expires_at = _token_expiry(token)
+        if self._entry.data.get(CONF_TOKEN) != token:
+            self.hass.config_entries.async_update_entry(
+                self._entry, data={**self._entry.data, CONF_TOKEN: token}
+            )
+
+    @property
+    def logs_in_by_itself(self) -> bool:
+        """Return whether the client renews the token with email and password."""
+
+        return bool(getattr(self.client, "has_credentials", False))
+
     def _check_token_expiry(self) -> None:
-        """Fail fast on an expired token and warn before it expires.
+        """Fail fast on an expired pasted token and warn before it expires.
 
         The expiry is read from the JWT itself, so there is no point asking
         Niba with a token past it: go straight to reauth. A week before, a
         repair issue gives the user time to renew it on their own schedule.
+        With email and password none of this applies: the client logs in
+        again by itself before the token runs out.
         """
 
         expires_at = self._token_expires_at
         issue_id = f"token_expiring_{self._entry.entry_id}"
-        if expires_at is None:
+        if expires_at is None or self.logs_in_by_itself:
             ir.async_delete_issue(self.hass, DOMAIN, issue_id)
             return
 
@@ -192,7 +221,7 @@ class NibaCoordinator(DataUpdateCoordinator[NibaData]):
             translation_key="token_expiring",
             translation_placeholders={
                 "title": self._entry.title,
-                "days": str(max(remaining.days, 0)),
+                "remaining": _remaining_text(remaining),
                 "date": expires_at.astimezone(METER_TZ).strftime("%d/%m/%Y %H:%M"),
             },
         )

@@ -85,6 +85,8 @@ def snapshot(hass: HomeAssistant, entry: ConfigEntry) -> dict[str, Any]:
             else None
         ),
         "entities": _entity_ids(hass, entry),
+        # The token renews itself: the card has nothing to warn about.
+        "auto_login": coordinator.logs_in_by_itself,
         "entries": [
             {"entry_id": e.entry_id, "title": e.title} for e in _loaded_entries(hass)
         ],

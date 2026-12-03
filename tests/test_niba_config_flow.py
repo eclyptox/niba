@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 from datetime import UTC, datetime, timedelta
 import json
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 from homeassistant import config_entries
 from homeassistant.core import HomeAssistant
@@ -13,7 +13,12 @@ from homeassistant.data_entry_flow import FlowResultType
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.niba.api import NibaApiError, NibaAuthError, parse_user
+from custom_components.niba.api import (
+    NibaApiError,
+    NibaAuthError,
+    decode_token,
+    parse_user,
+)
 from custom_components.niba.const import (
     CONF_CUPS,
     CONF_TOKEN,
@@ -22,6 +27,7 @@ from custom_components.niba.const import (
 )
 
 CUPS = "ES0021000000000000AA"
+PASSWORD = "secret"
 OTHER_CUPS = "ES0021000000000000BB"
 
 
@@ -50,21 +56,84 @@ def _jwt(email: str = "a@b.c", *, expired: bool = False) -> str:
     return ".".join(parts)
 
 
-def _patch_client(**overrides):
-    client = AsyncMock()
-    client.validate_token.return_value = parse_user({"email": "a@b.c"})
-    client.get_consumption_period.return_value = None
-    for key, value in overrides.items():
-        setattr(client, key, AsyncMock(side_effect=value))
+class _FakeClient:
+    """Stands in for NibaApiClient in the flow: no HTTP at all."""
+
+    def __init__(self, overrides: dict[str, Exception], login_email: str) -> None:
+        self._overrides = overrides
+        self._login_email = login_email
+        self._token: str | None = None
+
+    def setup(self, token=None, *, email=None, password=None) -> _FakeClient:
+        self._token = token
+        self._password = password
+        return self
+
+    def _maybe_raise(self, name: str) -> None:
+        if name in self._overrides:
+            raise self._overrides[name]
+
+    @property
+    def token_info(self):
+        return decode_token(self._token)
+
+    async def login(self) -> str:
+        self._maybe_raise("login")
+        if self._password != PASSWORD:
+            raise NibaAuthError("Niba rejected the email or password")
+        self._token = _jwt(self._login_email)
+        return self._token
+
+    async def validate_token(self):
+        self._maybe_raise("validate_token")
+        return parse_user({"email": "a@b.c"})
+
+    async def get_contracts(self):
+        self._maybe_raise("get_contracts")
+        return ()
+
+    async def get_consumption_period(self, cups: str):
+        self._maybe_raise("get_consumption_period")
+
+
+def _patch_client(login_email: str = "a@b.c", **overrides):
+    fake = _FakeClient(overrides, login_email)
     return patch(
-        "custom_components.niba.config_flow.NibaApiClient", return_value=client
+        "custom_components.niba.config_flow.NibaApiClient",
+        side_effect=lambda session, token=None, **kw: fake.setup(token, **kw),
+    )
+
+
+async def _start_user(hass: HomeAssistant, method: str = "token"):
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_USER}
+    )
+    assert result["type"] is FlowResultType.MENU
+    return await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"next_step_id": method}
+    )
+
+
+async def _start_reauth(hass: HomeAssistant, entry, step: str = "reauth_confirm"):
+    result = await entry.start_reauth_flow(hass)
+    assert result["type"] is FlowResultType.MENU
+    return await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"next_step_id": step}
+    )
+
+
+async def _start_reconfigure(
+    hass: HomeAssistant, entry, step: str = "reconfigure_token"
+):
+    result = await entry.start_reconfigure_flow(hass)
+    assert result["type"] is FlowResultType.MENU
+    return await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"next_step_id": step}
     )
 
 
 async def _run_flow(hass: HomeAssistant, token: str, cups: str = CUPS):
-    result = await hass.config_entries.flow.async_init(
-        DOMAIN, context={"source": config_entries.SOURCE_USER}
-    )
+    result = await _start_user(hass)
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"], {CONF_TOKEN: token}
     )
@@ -189,7 +258,7 @@ async def test_reauth_updates_the_stored_token(
     new_token = _jwt()
 
     with _patch_client():
-        result = await entry.start_reauth_flow(hass)
+        result = await _start_reauth(hass, entry)
         result = await hass.config_entries.flow.async_configure(
             result["flow_id"], {CONF_TOKEN: new_token}
         )
@@ -210,7 +279,7 @@ async def test_reauth_rejects_an_expired_token(
     entry.add_to_hass(hass)
 
     with _patch_client():
-        result = await entry.start_reauth_flow(hass)
+        result = await _start_reauth(hass, entry)
         result = await hass.config_entries.flow.async_configure(
             result["flow_id"], {CONF_TOKEN: _jwt(expired=True)}
         )
@@ -227,9 +296,7 @@ async def test_token_steps_expose_the_portal_url_placeholder(
     """Without the placeholder the dialog would show a literal '{url}'."""
 
     with _patch_client():
-        result = await hass.config_entries.flow.async_init(
-            DOMAIN, context={"source": config_entries.SOURCE_USER}
-        )
+        result = await _start_user(hass)
     assert result["description_placeholders"] == {"url": NIBA_CLIENT_URL}
 
     entry = MockConfigEntry(
@@ -239,7 +306,7 @@ async def test_token_steps_expose_the_portal_url_placeholder(
     )
     entry.add_to_hass(hass)
     with _patch_client():
-        result = await entry.start_reauth_flow(hass)
+        result = await _start_reauth(hass, entry)
 
     # Home Assistant adds its own "name" placeholder to reauth flows.
     assert result["description_placeholders"]["url"] == NIBA_CLIENT_URL
@@ -261,9 +328,7 @@ async def test_every_placeholder_in_strings_is_provided(
     )
 
     with _patch_client():
-        result = await hass.config_entries.flow.async_init(
-            DOMAIN, context={"source": config_entries.SOURCE_USER}
-        )
+        result = await _start_user(hass)
         provided = set(result["description_placeholders"] or {})
         needed = set(
             re.findall(r"\{(\w+)\}", strings["config"]["step"]["user"]["description"])
@@ -292,8 +357,8 @@ async def test_reconfigure_swaps_the_token_before_it_expires(
     new_token = _jwt()
 
     with _patch_client():
-        result = await entry.start_reconfigure_flow(hass)
-        assert result["step_id"] == "reconfigure"
+        result = await _start_reconfigure(hass, entry)
+        assert result["step_id"] == "reconfigure_token"
         assert result["description_placeholders"]["url"] == NIBA_CLIENT_URL
         result = await hass.config_entries.flow.async_configure(
             result["flow_id"], {CONF_TOKEN: new_token}
@@ -318,9 +383,9 @@ async def test_a_token_from_another_account_is_refused(
 
     with _patch_client():
         if start == "reauth":
-            result = await entry.start_reauth_flow(hass)
+            result = await _start_reauth(hass, entry)
         else:
-            result = await entry.start_reconfigure_flow(hass)
+            result = await _start_reconfigure(hass, entry)
         result = await hass.config_entries.flow.async_configure(
             result["flow_id"], {CONF_TOKEN: _jwt("someone@else.es")}
         )
@@ -342,10 +407,116 @@ async def test_entries_without_an_email_accept_any_account(
     new_token = _jwt("someone@else.es")
 
     with _patch_client():
-        result = await entry.start_reauth_flow(hass)
+        result = await _start_reauth(hass, entry)
         result = await hass.config_entries.flow.async_configure(
             result["flow_id"], {CONF_TOKEN: new_token}
         )
 
     assert result["reason"] == "reauth_successful"
     assert entry.data[CONF_TOKEN] == new_token
+
+
+async def test_login_flow_stores_email_password_and_token(
+    recorder_mock: None, hass: HomeAssistant
+) -> None:
+    with _patch_client():
+        result = await _start_user(hass, "login")
+        assert result["step_id"] == "login"
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {"email": " a@b.c ", "password": PASSWORD}
+        )
+        assert result["step_id"] == "cups"
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {CONF_CUPS: CUPS}
+        )
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["data"]["email"] == "a@b.c"
+    assert result["data"]["password"] == PASSWORD
+    assert decode_token(result["data"][CONF_TOKEN]).email == "a@b.c"
+    assert result["result"].unique_id == f"a@b.c:{CUPS}"
+
+
+async def test_a_wrong_password_is_reported(
+    recorder_mock: None, hass: HomeAssistant
+) -> None:
+    with _patch_client():
+        result = await _start_user(hass, "login")
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {"email": "a@b.c", "password": "nope"}
+        )
+
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"base": "invalid_login"}
+
+
+async def test_reconfigure_moves_a_token_entry_to_email_and_password(
+    recorder_mock: None, hass: HomeAssistant
+) -> None:
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=f"a@b.c:{CUPS}",
+        data={CONF_TOKEN: "old-token", CONF_CUPS: CUPS},
+    )
+    entry.add_to_hass(hass)
+
+    with _patch_client():
+        result = await _start_reconfigure(hass, entry, "reconfigure_login")
+        # The account email is offered, taken from the entry.
+        schema = result["data_schema"].schema
+        email_key = next(k for k in schema if k == "email")
+        assert email_key.default() == "a@b.c"
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {"email": "a@b.c", "password": PASSWORD}
+        )
+
+    assert result["reason"] == "reconfigure_successful"
+    assert entry.data["password"] == PASSWORD
+    assert entry.data[CONF_CUPS] == CUPS
+    assert entry.data[CONF_TOKEN] != "old-token"
+
+
+async def test_login_of_another_account_is_refused(
+    recorder_mock: None, hass: HomeAssistant
+) -> None:
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=f"a@b.c:{CUPS}",
+        data={CONF_TOKEN: "old-token", CONF_CUPS: CUPS},
+    )
+    entry.add_to_hass(hass)
+
+    with _patch_client(login_email="someone@else.es"):
+        result = await _start_reauth(hass, entry, "reauth_login")
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {"email": "someone@else.es", "password": PASSWORD}
+        )
+
+    assert result["errors"] == {"base": "wrong_account"}
+    assert entry.data[CONF_TOKEN] == "old-token"
+
+
+async def test_pasting_a_token_drops_the_stored_password(
+    recorder_mock: None, hass: HomeAssistant
+) -> None:
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=f"a@b.c:{CUPS}",
+        data={
+            CONF_TOKEN: "old-token",
+            CONF_CUPS: CUPS,
+            "email": "a@b.c",
+            "password": PASSWORD,
+        },
+    )
+    entry.add_to_hass(hass)
+    new_token = _jwt()
+
+    with _patch_client():
+        result = await _start_reconfigure(hass, entry)
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {CONF_TOKEN: new_token}
+        )
+
+    assert result["reason"] == "reconfigure_successful"
+    assert entry.data == {CONF_TOKEN: new_token, CONF_CUPS: CUPS}

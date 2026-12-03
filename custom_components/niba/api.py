@@ -10,14 +10,18 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 import json
 import logging
 from typing import Any, Protocol
 
 API_BASE_URL = "https://api.clientes.niba.es/api"
+
+# With credentials, log in again when the token has less than this left.
+# Niba's tokens lasted 90 days until late 2026; they now last 16 hours.
+TOKEN_RENEW_MARGIN = timedelta(hours=1)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -53,6 +57,9 @@ class HttpSession(Protocol):
     """Small protocol matching aiohttp.ClientSession enough for tests."""
 
     def get(self, url: str, **kwargs: Any) -> Any:
+        """Return an async context manager yielding an HTTP response."""
+
+    def post(self, url: str, **kwargs: Any) -> Any:
         """Return an async context manager yielding an HTTP response."""
 
 
@@ -615,25 +622,101 @@ def parse_balance(payload: Mapping[str, Any]) -> Balance:
 
 
 class NibaApiClient:
-    """Async client for confirmed Niba API endpoints."""
+    """Async client for confirmed Niba API endpoints.
+
+    Works with a pasted token, with the account's email and password, or with
+    both. With credentials it logs in on its own: before the first request,
+    when the token is about to expire, and once more if Niba rejects it.
+    ``on_token`` is told about every new token so it can be stored.
+    """
 
     def __init__(
         self,
         session: HttpSession,
-        token: str,
+        token: str | None = None,
         *,
+        email: str | None = None,
+        password: str | None = None,
+        on_token: Callable[[str], None] | None = None,
         base_url: str = API_BASE_URL,
     ) -> None:
-        """Store the injected HTTP session and the raw authorization token."""
+        """Store the injected HTTP session and whatever credentials there are."""
 
         self._session = session
-        self._token = normalize_token(token)
+        self._email = email.strip() if email else None
+        self._password = password or None
+        if not token and not self.has_credentials:
+            raise NibaAuthError("Missing token and credentials")
+        self._token: str | None = normalize_token(token) if token else None
+        self.on_token = on_token
         self._base_url = base_url.rstrip("/")
+        self._login_lock = asyncio.Lock()
+
+    @property
+    def has_credentials(self) -> bool:
+        """Return whether the client can log in by itself."""
+
+        return bool(self._email and self._password)
+
+    @property
+    def token(self) -> str | None:
+        """Return the token in use, if any yet."""
+
+        return self._token
+
+    async def login(self) -> str:
+        """Log in with email and password and keep the token Niba returns."""
+
+        if not self.has_credentials:
+            raise NibaAuthError("No email and password to log in with")
+        payload = await self._request(
+            "post",
+            "/users/login",
+            json={"email": self._email, "password": self._password},
+            auth=False,
+        )
+        token = payload.get("token") if isinstance(payload, Mapping) else None
+        if not isinstance(token, str) or not token:
+            raise NibaPayloadError("Login response has no token")
+        self._token = normalize_token(token)
+        _LOGGER.debug("Logged in to Niba; new token expires %s", self._expires_at())
+        if self.on_token is not None:
+            self.on_token(self._token)
+        return self._token
+
+    async def ensure_token(self) -> None:
+        """Log in if there is no usable token and credentials allow it."""
+
+        if not self.has_credentials or not self._needs_login():
+            return
+        async with self._login_lock:
+            # Another request may have logged in while this one waited.
+            if self._needs_login():
+                await self.login()
+
+    def _expires_at(self) -> datetime | None:
+        if not self._token:
+            return None
+        try:
+            return decode_token(self._token).expires_at
+        except NibaAuthError:
+            return None
+
+    def _needs_login(self) -> bool:
+        if not self._token:
+            return True
+        expires_at = self._expires_at()
+        return (
+            expires_at is not None
+            and expires_at - datetime.now(UTC) <= TOKEN_RENEW_MARGIN
+        )
 
     @property
     def token_info(self) -> TokenInfo:
         """Return decoded JWT metadata."""
 
+        if not self._token:
+            raise NibaAuthError("Not logged in yet")
         return decode_token(self._token)
 
     async def get_user(self) -> User:
@@ -746,19 +829,50 @@ class NibaApiClient:
         return await self.get_user()
 
     async def _get(self, path: str, params: Mapping[str, str] | None = None) -> Any:
-        headers = {
-            "authorization": f"token {self._token}",
-            "accept": "application/json",
-        }
+        await self.ensure_token()
+        try:
+            return await self._request("get", path, params=params)
+        except NibaAuthError:
+            if not self.has_credentials:
+                raise
+        # Rejected before its expiry (revoked, or a new login elsewhere):
+        # log in once more and retry. A second rejection is final.
+        async with self._login_lock:
+            await self.login()
+        return await self._request("get", path, params=params)
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Mapping[str, str] | None = None,
+        json: Mapping[str, Any] | None = None,
+        auth: bool = True,
+    ) -> Any:
+        headers = {"accept": "application/json"}
+        if auth:
+            if not self._token:
+                raise NibaAuthError("Not logged in to Niba")
+            headers["authorization"] = f"token {self._token}"
         url = f"{self._base_url}{path}"
-        _LOGGER.debug("GET %s %s", path, params or "")
+        # Never log the body: on /users/login it carries the password.
+        _LOGGER.debug("%s %s %s", method.upper(), path, params or "")
         kwargs: dict[str, Any] = {"headers": headers}
         if params:
             kwargs["params"] = dict(params)
+        if json is not None:
+            kwargs["json"] = dict(json)
         try:
-            async with self._session.get(url, **kwargs) as response:
-                if response.status in (401, 403):
-                    raise NibaAuthError(f"Niba rejected the token on {path}")
+            async with getattr(self._session, method)(url, **kwargs) as response:
+                if response.status in (401, 403) or (
+                    not auth and response.status in (400, 404, 422)
+                ):
+                    raise NibaAuthError(
+                        "Niba rejected the email or password"
+                        if not auth
+                        else f"Niba rejected the token on {path}"
+                    )
                 if response.status >= 400:
                     text = await response.text()
                     # The path matters: a 404 on /cups/... means the CUPS is

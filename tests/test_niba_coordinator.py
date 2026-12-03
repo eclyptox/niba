@@ -482,7 +482,7 @@ async def test_a_token_about_to_expire_raises_a_repair_issue(
     issue = ir.async_get(hass).async_get_issue(DOMAIN, issue_id)
     assert issue is not None
     assert issue.translation_key == "token_expiring"
-    assert issue.translation_placeholders["days"] in {"2", "3"}
+    assert issue.translation_placeholders["remaining"] in {"2 días", "3 días"}
     assert issue.translation_placeholders["title"] == "Niba X"
 
 
@@ -561,3 +561,40 @@ async def test_seeding_the_floor_clamps_the_data_already_loaded(
     coordinator.seed_accumulated_floor(140.0)
 
     assert coordinator.data.accumulated_consumption == 140.0
+
+
+def test_remaining_time_reads_in_hours_under_a_day() -> None:
+    from custom_components.niba.coordinator import _remaining_text
+
+    assert _remaining_text(timedelta(hours=16, minutes=30)) == "16 horas"
+    assert _remaining_text(timedelta(minutes=20)) == "1 hora"
+    assert _remaining_text(timedelta(days=1, hours=5)) == "1 día"
+    assert _remaining_text(timedelta(days=6)) == "6 días"
+
+
+async def test_with_credentials_a_short_token_raises_no_repair_issue(
+    recorder_mock: None, hass: HomeAssistant
+) -> None:
+    client = _FakeClient()
+    client.has_credentials = True
+    coordinator = _coordinator(hass, client, token=_jwt(timedelta(hours=10)))
+
+    await coordinator._async_update_data()
+
+    issue_id = f"token_expiring_{coordinator.config_entry.entry_id}"
+    assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is None
+
+
+async def test_a_renewed_token_is_stored_in_the_entry(
+    recorder_mock: None, hass: HomeAssistant
+) -> None:
+    client = _FakeClient()
+    coordinator = _coordinator(hass, client)
+    new_token = _jwt(timedelta(hours=16))
+
+    # The coordinator hands the client this callback on creation.
+    client.on_token(new_token)
+
+    assert coordinator.config_entry.data[CONF_TOKEN] == new_token
+    assert coordinator.token_expires_at is not None
+    assert coordinator.token_expires_at > datetime.now(UTC) + timedelta(hours=15)

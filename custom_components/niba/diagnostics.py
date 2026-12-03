@@ -9,11 +9,12 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 
 from .api import card_payload
-from .const import CONF_CUPS, CONF_TOKEN
+from .const import CONF_CUPS, CONF_PASSWORD, CONF_TOKEN
 from .coordinator import NibaCoordinator
 
 TO_REDACT = {
     CONF_TOKEN,
+    CONF_PASSWORD,
     CONF_CUPS,
     "cups_electricity",
     "email",

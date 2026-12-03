@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Integración personalizada de Home Assistant (distribuida vía HACS) que consulta la API privada de clientes de [Niba](https://niba.es): consumo eléctrico del período en curso, historial de facturas y saldo del monedero / batería solar.
 
-No hay API pública: la autenticación se hace con un JWT que el usuario copia del navegador y que se envía como cabecera `authorization: token <JWT>`.
+No hay API pública. Cada petición lleva un JWT en la cabecera `authorization: token <JWT>`, que se obtiene de dos formas: la integración inicia sesión con el email y la contraseña de la cuenta (`POST /users/login`, lo recomendado), o el usuario pega el token que la web guarda en el navegador.
 
 ## Entorno y comandos
 
@@ -77,15 +77,16 @@ Los sensores son declarativos: `NibaSensorDescription` extiende `SensorEntityDes
 
 **Días recientes** — con la cadencia de las facturas el coordinator pide `RECENT_DAYS` (35) de `consumption-daily`; alimentan los sensores del último día, la gráfica de la tarjeta y, si cubren el rango, la importación de estadísticas (`_covered`), que así no repite la petición. Un error ahí no tumba el ciclo: se quedan los días anteriores.
 
-**Token** — `_check_token_expiry` corre antes de cada ciclo: caducado → `ConfigEntryAuthFailed` sin llamar a Niba; a menos de `TOKEN_EXPIRY_WARNING_DAYS` crea la reparación `token_expiring_<entry_id>` (se borra sola con un token nuevo y en `async_remove_entry`).
+**Login y token** — con `email`/`password` en la entrada, `NibaApiClient` inicia sesión solo: antes de la primera petición, cuando al token le queda menos de `TOKEN_RENEW_MARGIN` (1 h) y una vez más si una petición da 401/403. Un `asyncio.Lock` evita que las cuatro peticiones en paralelo de un ciclo inicien sesión cuatro veces. Cada token nuevo llega al coordinator por `client.on_token`, que lo guarda en `entry.data` (sin recargar: no hay update listener) para no iniciar sesión en cada arranque. El cuerpo de `/users/login` nunca se loguea. Sin credenciales, `_check_token_expiry` corre antes de cada ciclo: caducado → `ConfigEntryAuthFailed` sin llamar a Niba; a menos de `TOKEN_EXPIRY_WARNING_DAYS` crea la reparación `token_expiring_<entry_id>` (se borra sola con un acceso nuevo y en `async_remove_entry`). Con credenciales no hay reparación ni aviso en la tarjeta (`auto_login` en el snapshot).
 
-**`config_flow.py`** — dos pasos (token → CUPS) más reauth y reconfigure (cambiar el token antes de que caduque), que comparten `_async_new_token` y rechazan un token de otra cuenta (`wrong_account`, comparando el email del JWT con el del `unique_id`). El `unique_id` es `f"{email}:{cups}"`, de forma que una misma cuenta Niba puede tener varios puntos de suministro; cada entrada es un dispositivo distinto, titulado por su CUPS.
+**`config_flow.py`** — alta, reauth y reconfigure empiezan con un menú: email y contraseña (`login`, `reauth_login`, `reconfigure_login`) o token (`token`, `reauth_confirm`, `reconfigure_token`). Todos validan con `_async_try_login` / `_async_try_token` y rechazan otra cuenta (`wrong_account`, comparando el email del JWT con el del `unique_id`). Pegar un token **borra** email y contraseña de la entrada: si no, el cliente volvería a iniciar sesión y descartaría el token. El `unique_id` es `f"{email}:{cups}"`, de forma que una misma cuenta Niba puede tener varios puntos de suministro; cada entrada es un dispositivo distinto, titulado por su CUPS.
 
 ## Hechos verificados contra la API real
 
 Comprobado con un token real el 2026-09-07; útil para no volver a investigarlo:
 
-- **El token dura 90 días exactos** (`exp - iat` del JWT).
+- **El token dura 16 horas** (`exp - iat`), comprobado el 2026-12-03. Hasta septiembre de 2026 duraba 90 días exactos. No hay endpoint de refresco: la web solo consigue tokens al iniciar sesión.
+- **Login** (sacado del bundle de la web el 2026-12-03; **pendiente de probar con credenciales reales**): `POST /api/users/login` con `{"email", "password"}` (y un `encoded_identifier` opcional que la web manda y no hace falta) devuelve `{"token"}`. Hay también `/users/social-auth` (Google, con `social_token`) y `/guests/login` + `/guests/validate-otp` (DNI y SMS): ninguno de los dos se puede automatizar. Quien entra con Google no tiene contraseña hasta que la crea con «¿Has olvidado tu contraseña?». Los endpoints están en el chunk `sdk.gen-*.js` de clientes.niba.es.
 - **`/contracts`** devuelve `cups` (22 caracteres), `status` (`Active`), `contract_number`, `product.family` (`Electricity`, y `GAS` para el gas), `product.self_consumption` y la dirección del suministro.
 - **`end_at` de `/consumption-period` es la última fecha con datos, no el cierre del período**: coincide con `date_last_data` y con hoy. Por eso no hay sensor ni atributo de "días restantes"; `elapsed_days` sí es fiable y reproduce el `average_value` de Niba.
 - **`solar_battery` de `/balances` puede igualar a `amount`** legítimamente: es la parte del saldo generada por autoconsumo.

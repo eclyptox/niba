@@ -308,13 +308,17 @@ class NibaCard extends HTMLElement {
     const title = this._config.title || "Niba";
     const cups = d?.cups ? `${d.cups.slice(0, 6)}···${d.cups.slice(-4)}` : "";
     let token = "";
-    if (d?.token_expires_at) {
-      const days = Math.floor((new Date(d.token_expires_at) - Date.now()) / 86400000);
-      const tone = days <= 3 ? "bad" : days <= 14 ? "warn" : "";
+    if (d?.token_expires_at && !d.auto_login) {
+      const ms = new Date(d.token_expires_at) - Date.now();
+      const days = Math.floor(ms / 86400000);
+      const hours = Math.floor(ms / 3600000);
+      const tone = days < 3 ? "bad" : days <= 14 ? "warn" : "";
+      // Under a day left is still a working token: show hours, not "expired".
+      const left = ms <= 0 ? "Token caducado" : days >= 1 ? `Token · ${days} d` : `Token · ${Math.max(hours, 0)} h`;
       if (days <= 30)
         token = `<button class="chip ${tone}" data-action="token" title="El token caduca el ${esc(
           new Date(d.token_expires_at).toLocaleString(this._locale),
-        )}"><ha-icon icon="mdi:key-chain-variant"></ha-icon>${days <= 0 ? "Token caducado" : `Token · ${days} d`}</button>`;
+        )}"><ha-icon icon="mdi:key-chain-variant"></ha-icon>${left}</button>`;
     }
     const stale = d && d.available === false ? `<span class="chip bad"><ha-icon icon="mdi:cloud-alert"></ha-icon>Sin conexión</span>` : "";
     const refresh = d?.entities?.refresh

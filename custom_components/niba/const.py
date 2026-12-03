@@ -9,6 +9,8 @@ NIBA_CLIENT_URL = "https://clientes.niba.es"
 
 CONF_CUPS = "cups"
 CONF_TOKEN = "token"
+CONF_EMAIL = "email"
+CONF_PASSWORD = "password"
 
 API_REFRESH_MINUTES = 60
 BILLS_REFRESH_HOURS = 6

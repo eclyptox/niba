@@ -2,8 +2,24 @@
   "config": {
     "step": {
       "user": {
+        "title": "Niba",
+        "description": "¿Cómo quieres conectar con Niba?\n\nNiba no tiene API pública. Lo más cómodo es darle a Home Assistant el email y la contraseña de tu cuenta: los tokens que da la web ahora caducan en unas 16 horas.",
+        "menu_options": {
+          "login": "Email y contraseña (recomendado: se renueva solo)",
+          "token": "Pegar un token del navegador (caduca en unas horas)"
+        }
+      },
+      "login": {
+        "title": "Niba — Email y contraseña",
+        "description": "Home Assistant iniciará sesión en Niba por su cuenta y renovará el acceso antes de que caduque, así que no tendrás que volver a hacer nada.\n\nSi entras en [clientes.niba.es]({url}) con Google, tu cuenta no tiene contraseña: créala en la pantalla de inicio de sesión con **«¿Has olvidado tu contraseña?»** y tu email, y vuelve aquí.",
+        "data": {
+          "email": "Email",
+          "password": "Contraseña"
+        }
+      },
+      "token": {
         "title": "Niba — Token",
-        "description": "Niba no tiene API pública, así que la integración usa el token de tu sesión en la web de clientes.\n\n1. Abre [clientes.niba.es]({url}) e inicia sesión.\n2. Pulsa **F12** para abrir las herramientas de desarrollo del navegador.\n3. Ve a la pestaña **Application** (**Almacenamiento** en Firefox) → **Local Storage** → `{url}`.\n4. Copia el valor de la clave `token`. Es un texto largo que empieza por `eyJ`.\n\nPégalo abajo tal cual: da igual si incluye el prefijo `token ` o solo el JWT.",
+        "description": "Pega el token de tu sesión en la web de clientes. **Caduca en unas 16 horas**: cuando pase, tendrás que pegar otro. Para no tener que hacerlo, usa email y contraseña.\n\n1. Abre [clientes.niba.es]({url}) e inicia sesión.\n2. Pulsa **F12** para abrir las herramientas de desarrollo del navegador.\n3. Ve a la pestaña **Application** (**Almacenamiento** en Firefox) → **Local Storage** → `{url}`.\n4. Copia el valor de la clave `token`. Es un texto largo que empieza por `eyJ`.\n\nPégalo abajo tal cual: da igual si incluye el prefijo `token ` o solo el JWT.",
         "data": {
           "token": "Token JWT"
         }
@@ -15,16 +31,48 @@
           "cups": "Punto de suministro (CUPS)"
         }
       },
+      "reauth": {
+        "title": "Niba — Volver a conectar",
+        "description": "Niba ya no acepta el acceso de esta integración. ¿Cómo quieres conectar?",
+        "menu_options": {
+          "reauth_login": "Email y contraseña (recomendado: se renueva solo)",
+          "reauth_confirm": "Pegar un token del navegador (caduca en unas horas)"
+        }
+      },
+      "reauth_login": {
+        "title": "Niba — Email y contraseña",
+        "description": "Home Assistant iniciará sesión en Niba por su cuenta y renovará el acceso antes de que caduque, así que no tendrás que volver a hacer nada.\n\nSi entras en [clientes.niba.es]({url}) con Google, tu cuenta no tiene contraseña: créala en la pantalla de inicio de sesión con **«¿Has olvidado tu contraseña?»** y tu email, y vuelve aquí.",
+        "data": {
+          "email": "Email",
+          "password": "Contraseña"
+        }
+      },
       "reauth_confirm": {
         "title": "Niba — Renovar token",
-        "description": "El token ha caducado y Niba ha dejado de aceptarlo. Los tokens caducan cada cierto tiempo, así que habrá que repetir esto de vez en cuando.\n\n1. Abre [clientes.niba.es]({url}) e inicia sesión de nuevo.\n2. Pulsa **F12** para abrir las herramientas de desarrollo del navegador.\n3. Ve a la pestaña **Application** (**Almacenamiento** en Firefox) → **Local Storage** → `{url}`.\n4. Copia el valor de la clave `token`. Es un texto largo que empieza por `eyJ`.\n\nSi no aparece, cierra sesión y vuelve a entrar para que la web genere uno nuevo.",
+        "description": "El token ha caducado y Niba ha dejado de aceptarlo.\n\n1. Abre [clientes.niba.es]({url}) e inicia sesión.\n2. Pulsa **F12** para abrir las herramientas de desarrollo del navegador.\n3. Ve a la pestaña **Application** (**Almacenamiento** en Firefox) → **Local Storage** → `{url}`.\n4. Copia el valor de la clave `token`. Es un texto largo que empieza por `eyJ`.\n\nSi no aparece, cierra sesión y vuelve a entrar para que la web genere uno nuevo.",
         "data": {
           "token": "Nuevo token JWT"
         }
       },
       "reconfigure": {
+        "title": "Niba — Cambiar acceso",
+        "description": "Cambia cómo se conecta la integración con Niba.",
+        "menu_options": {
+          "reconfigure_login": "Email y contraseña (recomendado: se renueva solo)",
+          "reconfigure_token": "Pegar un token del navegador (caduca en unas horas)"
+        }
+      },
+      "reconfigure_login": {
+        "title": "Niba — Email y contraseña",
+        "description": "Home Assistant iniciará sesión en Niba por su cuenta y renovará el acceso antes de que caduque, así que no tendrás que volver a hacer nada.\n\nSi entras en [clientes.niba.es]({url}) con Google, tu cuenta no tiene contraseña: créala en la pantalla de inicio de sesión con **«¿Has olvidado tu contraseña?»** y tu email, y vuelve aquí.",
+        "data": {
+          "email": "Email",
+          "password": "Contraseña"
+        }
+      },
+      "reconfigure_token": {
         "title": "Niba — Cambiar token",
-        "description": "Pega un token nuevo antes de que caduque el actual, sin esperar a que Niba lo rechace.\n\n1. Abre [clientes.niba.es]({url}) y, si ya tenías la sesión abierta, ciérrala y vuelve a entrar: así el token nuevo dura 90 días desde hoy.\n2. Pulsa **F12** para abrir las herramientas de desarrollo del navegador.\n3. Ve a la pestaña **Application** (**Almacenamiento** en Firefox) → **Local Storage** → `{url}`.\n4. Copia el valor de la clave `token`. Es un texto largo que empieza por `eyJ`.",
+        "description": "Pega un token nuevo. Si ahora usas email y contraseña, se dejarán de usar.\n\n1. Abre [clientes.niba.es]({url}) e inicia sesión.\n2. Pulsa **F12** para abrir las herramientas de desarrollo del navegador.\n3. Ve a la pestaña **Application** (**Almacenamiento** en Firefox) → **Local Storage** → `{url}`.\n4. Copia el valor de la clave `token`. Es un texto largo que empieza por `eyJ`.",
         "data": {
           "token": "Nuevo token JWT"
         }
@@ -36,7 +84,8 @@
       "token_expired": "El token ya ha expirado. Copia uno nuevo desde el navegador.",
       "invalid_cups": "No se encontró consumo para ese CUPS. Comprueba el código.",
       "unknown": "Error inesperado.",
-      "wrong_account": "Ese token es de otra cuenta de Niba. Inicia sesión con la cuenta de este suministro."
+      "wrong_account": "Esa cuenta no es la de este suministro. Usa la cuenta de Niba con la que lo añadiste.",
+      "invalid_login": "Niba no acepta ese email y contraseña. Si entras con Google, crea antes una contraseña con «¿Has olvidado tu contraseña?»."
     },
     "abort": {
       "already_configured": "Esta cuenta Niba ya está configurada.",
@@ -47,7 +96,7 @@
   "issues": {
     "token_expiring": {
       "title": "El token de Niba caduca pronto ({title})",
-      "description": "El token con el que Home Assistant consulta Niba caduca en {days} días, el {date}. Cuando caduque, los sensores dejarán de actualizarse hasta que pongas uno nuevo.\n\nPara renovarlo sin esperar: inicia sesión de nuevo en la web de clientes de Niba, copia el valor de la clave `token` de Local Storage (como al configurar la integración) y, en **Ajustes → Dispositivos y servicios → Niba → ⋮ → Reconfigurar**, pégalo.\n\nEste aviso desaparece solo cuando el token nuevo esté en uso."
+      "description": "El token con el que Home Assistant consulta Niba caduca en {remaining}, el {date}. Cuando caduque, los sensores dejarán de actualizarse.\n\nLa solución definitiva es conectar con **email y contraseña**: Home Assistant iniciará sesión solo y este aviso no volverá. Ve a **Ajustes → Dispositivos y servicios → Niba → ⋮ → Reconfigurar** y elige «Email y contraseña». Si entras en Niba con Google, crea antes una contraseña con «¿Has olvidado tu contraseña?».\n\nEste aviso desaparece solo cuando el acceso nuevo esté en uso."
     }
   }
 }
